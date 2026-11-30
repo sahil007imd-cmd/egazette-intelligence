@@ -702,15 +702,75 @@ jobs:
               context = browser.new_context(accept_downloads=True, ignore_https_errors=True, viewport={"width":1600,"height":1000})
               page = context.new_page()
               page.set_default_timeout(120000)
-              page.goto(HOME, wait_until="domcontentloaded", timeout=120000)
-              page.wait_for_timeout(3000)
-              session = re.search(r"https://egazette\.gov\.in/\(S\([^)]+\)\)", page.url, re.I) or re.search(r"https://egazette\.gov\.in/\(S\([^)]+\)\)", page.content(), re.I)
-              if not session:
-                  raise RuntimeError("eGazette session URL was not generated")
-              recent = session.group(0) + "/RecentUploads.aspx?Category=6"
-              records = load_records(page, recent)
-              if not records:
-                  raise RuntimeError("No valid Gazette records found after 3 attempts")
+              # The eGazette portal may serve either a sessionless URL or an
+              # ASP.NET /(S(...))/ session URL. Do not require a session token.
+              # Verify actual Gazette rows before accepting either route.
+              records = []
+              recent = None
+              session_pattern = re.compile(
+                  r"https://egazette\.gov\.in/\(S\([^)]+\)\)", re.I
+              )
+              for session_attempt in range(1, 4):
+                  try:
+                      page.goto(
+                          HOME, wait_until="domcontentloaded", timeout=120000
+                      )
+                      page.wait_for_timeout(3000)
+                      home_html = page.content()
+                      session_match = (
+                          session_pattern.search(page.url)
+                          or session_pattern.search(home_html)
+                      )
+                      candidate_urls = []
+                      if session_match:
+                          candidate_urls.append(
+                              session_match.group(0)
+                              + "/RecentUploads.aspx?Category=6"
+                          )
+                      # Public endpoint works without a generated session on
+                      # deployments that do not issue ASP.NET session URLs.
+                      candidate_urls.append(
+                          urljoin(HOME, "RecentUploads.aspx?Category=6")
+                      )
+                      for candidate in dict.fromkeys(candidate_urls):
+                          try:
+                              print("Trying eGazette listings:", candidate)
+                              candidate_records = load_records(page, candidate)
+                              if candidate_records:
+                                  recent = candidate
+                                  records = candidate_records
+                                  print(
+                                      "eGazette listing validated:",
+                                      len(records), "records",
+                                  )
+                                  break
+                          except Exception as exc:
+                              print("eGazette listing warning:", exc)
+                      if records:
+                          break
+                  except Exception as exc:
+                      print(
+                          f"eGazette session attempt {session_attempt}/3 "
+                          f"failed: {exc}"
+                      )
+                  try:
+                      page.screenshot(
+                          path=str(
+                              DIAG_DIR / f"session_attempt_{session_attempt}.png"
+                          ), full_page=True
+                      )
+                      (
+                          DIAG_DIR / f"session_attempt_{session_attempt}.html"
+                      ).write_text(page.content(), encoding="utf-8")
+                  except Exception as exc:
+                      print("Session diagnostic warning:", exc)
+                  if session_attempt < 3:
+                      time.sleep(5 * session_attempt)
+              if not records or not recent:
+                  raise RuntimeError(
+                      "eGazette listings unavailable after session and "
+                      "sessionless URL retries; see diagnostic artifacts"
+                  )
               new_records = [r for r in records if r["gazette_number"] not in seen]
               print("New records:", len(new_records))
 
